@@ -1,0 +1,22 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Browser profiles / login state
+browser_profiles/
+
+# Runtime outputs
+output/
+*.log
+
+# macOS
+.DS_Store
