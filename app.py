@@ -37,7 +37,10 @@ from runners.enterprise.credit_china_runner import (
     prepare_government_procurement_page,
     run_credit_china_search_batch_with_page,
 )
+from runners.common.runner_utils import parse_keywords
+from runners.enterprise.gsxt_batch_state import load_latest_gsxt_batch
 from runners.enterprise.gsxt_runner import (
+    export_gsxt_batch,
     export_gsxt_dom_diagnostic,
     run_gsxt_penalty_batch_with_page,
 )
@@ -1445,6 +1448,9 @@ async def open_gsxt_browser():
         if not _gsxt_browser.contexts:
             return "已连接 GSXT 专用 Edge，但没有可用浏览器上下文。", None
         _gsxt_context = _gsxt_browser.contexts[0]
+        if not _gsxt_context.pages:
+            await _gsxt_context.new_page()
+        await _gsxt_context.pages[-1].bring_to_front()
         _gsxt_page = None
         return (
             "WAITING_FOR_USER_PAGE：GSXT 专用 Edge 已就绪。\n"
@@ -1560,29 +1566,59 @@ async def confirm_gsxt_login():
         )
 
 
-async def search_gsxt_penalties(company_names_text):
+async def search_gsxt_penalties(company_names_text, progress=gr.Progress()):
+    return await _run_gsxt_penalties(company_names_text, resume=False, progress=progress)
+
+
+async def resume_gsxt_penalties(company_names_text, progress=gr.Progress()):
+    return await _run_gsxt_penalties(company_names_text, resume=True, progress=progress)
+
+
+async def _run_gsxt_penalties(company_names_text, *, resume, progress):
     global _gsxt_page_ready, _gsxt_login_confirmed, _gsxt_run_lock
     global _gsxt_diagnostic_file, _gsxt_diagnostic_session
     empty = (None, None, None)
-    if not company_names_text or not company_names_text.strip():
-        return (*empty, "请输入公司名称。")
-    if _gsxt_page is None or _gsxt_page.is_closed():
-        return (*empty, "请先打开 GSXT 专用 Edge。")
-    if not _gsxt_page_ready:
-        return (*empty, "GSXT 首页尚未恢复，请先完成页面健康检查。")
-    if not _gsxt_login_confirmed:
-        return (*empty, "请先点击「我已登录，继续查询」。")
     if _gsxt_run_lock is None:
         _gsxt_run_lock = asyncio.Lock()
     if _gsxt_run_lock.locked():
-        return (*empty, "另一个 GSXT 批量任务正在运行。")
+        return (*empty, "另一个 GSXT 批量任务正在运行，请等待本轮结束后再继续。")
 
     async with _gsxt_run_lock:
         try:
+            state = None
+            if resume:
+                state = load_latest_gsxt_batch()
+                if state is None:
+                    return (*empty, "没有可继续的 GSXT 批次，请先开始一次批量查询。")
+                supplied_names = parse_keywords(company_names_text or "")
+                if supplied_names and supplied_names != state.company_names:
+                    return (*empty, "输入清单与最近的 GSXT 批次不同。请恢复原清单，或清空输入后点击「继续」；若要查询新清单，请开始新批次。")
+                company_names_text = "\n".join(state.company_names)
+                if not state.pending_indices:
+                    zip_path, excel_path, json_path, message = export_gsxt_batch(state)
+                    return (to_gradio_file(zip_path), to_gradio_file(excel_path), to_gradio_file(json_path), message)
+                # 重连或重新接管人工恢复的首页，不清空批次，也不自动登录。
+                if _gsxt_context is None or _gsxt_browser is None or not _gsxt_browser.is_connected():
+                    message, _ = await open_gsxt_browser()
+                    if _gsxt_context is None:
+                        return (*empty, message + "\n原批次进度已保留。")
+                message, _ = await attach_gsxt_user_page()
+                if not _gsxt_page_ready:
+                    return (*empty, message + "\n原批次进度已保留；恢复查询首页后再次点击「继续」。")
+            else:
+                if not company_names_text or not company_names_text.strip():
+                    return (*empty, "请输入公司名称。")
+                if not _gsxt_login_confirmed:
+                    return (*empty, "请先点击「我已登录，继续查询」。")
+
+            if _gsxt_page is None or _gsxt_page.is_closed():
+                return (*empty, "请先打开 GSXT 专用 Edge，并恢复查询首页。")
+            if not _gsxt_page_ready:
+                return (*empty, "GSXT 首页尚未恢复，请先完成页面健康检查。")
             health, session, diagnostic_zip = await check_current_gsxt_home(
                 _gsxt_page,
                 _gsxt_diagnostic_session,
-                label="批量任务启动前复查",
+                label="继续批次前复查" if resume else "批量任务启动前复查",
             )
             _gsxt_diagnostic_session = session
             _gsxt_diagnostic_file = diagnostic_zip
@@ -1600,16 +1636,15 @@ async def search_gsxt_penalties(company_names_text):
                 return (
                     *empty,
                     f"{result_status} / {health.state.value}：批量任务未启动。"
-                    "请恢复首页后重新确认登录。",
+                    "请恢复首页后重新确认登录；已有批次进度会保留。",
                 )
 
-            # 一次确认只授权一批；最终健康检查通过后才消耗确认。
             _gsxt_login_confirmed = False
-            zip_path, excel_path, json_path, message = (
-                await run_gsxt_penalty_batch_with_page(
-                    _gsxt_page,
-                    company_names_text.strip(),
-                )
+            zip_path, excel_path, json_path, message = await run_gsxt_penalty_batch_with_page(
+                _gsxt_page,
+                company_names_text.strip(),
+                batch_state=state,
+                progress_callback=lambda done, total, detail: progress((done, total), desc=detail),
             )
             return (
                 to_gradio_file(zip_path),
@@ -1618,8 +1653,7 @@ async def search_gsxt_penalties(company_names_text):
                 message,
             )
         except Exception as exc:
-            return (*empty, f"GSXT 批量查询失败：{type(exc).__name__}: {exc}")
-
+            return (*empty, f"GSXT 批量查询失败：{type(exc).__name__}: {exc}\n已落盘的批次进度会保留。恢复查询首页后点击「继续」，不要重新开始整批。")
 
 def get_gsxt_diagnostic_file():
     if _gsxt_diagnostic_file is None:
@@ -2002,7 +2036,7 @@ with gr.Blocks(
                                     _step_heading(
                                         2,
                                         "开始检索",
-                                        "按输入顺序检索企业，每家公司仅保存一张电脑屏幕现场截图。",
+                                        "按输入顺序检索企业，将查询页面另存为 PDF，包含保存时间和网址。",
                                     )
                                 )
                                 court_search_btn = gr.Button(
@@ -2026,7 +2060,7 @@ with gr.Blocks(
                                     )
                                 )
                                 court_zip_file = gr.File(
-                                    label="裁判文书网截图 ZIP",
+                                    label="裁判文书网页面 PDF ZIP",
                                     elem_classes=["result-file"],
                                 )
                                 court_excel_file = gr.File(
@@ -2039,9 +2073,9 @@ with gr.Blocks(
                             elem_classes=["site-details"],
                         ):
                             gr.Markdown(
-                                "每家公司只保存一张电脑屏幕现场截图，不生成网页完整长截图。"
-                                "截屏前程序会自动把鼠标移到屏幕最上方，等待 macOS 菜单栏"
-                                "和右上角系统时间展开。"
+                                "每家公司将查询页面按原网页宽高另存为一个完整 PDF，保留页面布局。"
+                                "PDF 每页页眉包含保存时间（含时区）和完整网址，"
+                                "便于核对查询页面来源。"
                             )
 
                 with gr.Tab(
@@ -2501,6 +2535,15 @@ with gr.Blocks(
                                     variant="primary",
                                     elem_classes=["search-action"],
                                 )
+                                gsxt_resume_btn = gr.Button(
+                                    "继续",
+                                    variant="secondary",
+                                    elem_classes=["secondary-action"],
+                                )
+                                gr.Markdown(
+                                    "中断后恢复 Edge 查询首页，再点「继续」。已完成的企业不会重跑；"
+                                    "继续使用原清单、编号和输出目录。每家自动保存进度，重启后仍可继续最近一批。"
+                                )
                                 gsxt_run_status = gr.Textbox(
                                     label="GSXT 运行状态",
                                     lines=4,
@@ -2541,8 +2584,11 @@ with gr.Blocks(
                                 "核对时不会猜选。企业查询出现验证码时暂停最多 5 分钟，你在"
                                 "Edge 中完成后程序自动续跑。进入企业详情后，程序依次打开行政处罚"
                                 "信息、列入经营异常名录信息和列入严重违法失信名单（黑名单）信息；"
-                                "成功判定后仍同时保存网页完整长截图和包含浏览器外框、地址栏及 "
-                                "macOS 右上角系统时间的电脑现场图。"
+                                "成功判定后每家只保存一张带查询信息抬头的网页整页截图；处罚记录"
+                                "有多页时，逐页各保存一张整页截图。"
+                                "每查完一家随机停 5～10 秒再查下一家；官网拒绝查询（结果页空白、"
+                                "HTTP 400）时会立即识别，冷却约 2 分钟后自动重试这一家一次，"
+                                "仍被拒才暂停批次。"
                             )
 
                 with gr.Tab(
@@ -2949,19 +2995,53 @@ with gr.Blocks(
         site_name="证监会失信记录查询",
         **common_dashboard_components,
     )
-    _wire_search_event(
-        button=gsxt_search_btn,
-        callback=search_gsxt_penalties,
-        callback_outputs=[
-            gsxt_zip_file,
-            gsxt_excel_file,
-            gsxt_json_file,
-            gsxt_run_status,
-        ],
-        status_output=gsxt_run_status,
-        site_name="国家企业信用信息公示系统（行政处罚）",
-        **common_dashboard_components,
-    )
+    # GSXT 两个按钮共享运行状态，避免运行中排队启动另一批。
+    def begin_gsxt(company_text, resume=False):
+        if resume and not (company_text or "").strip():
+            try:
+                state = load_latest_gsxt_batch()
+                if state is not None:
+                    company_text = "\n".join(state.company_names)
+            except Exception:
+                pass  # 由业务回调显示断点读取错误。
+        _, *dashboard = _begin_ui_task(company_text, "国家企业信用信息公示系统（行政处罚）")
+        return company_text, gr.Button(interactive=False), gr.Button(interactive=False), *dashboard
+
+    def finish_gsxt(company_text, status_text):
+        _, *dashboard = _finish_ui_task(company_text, status_text, "国家企业信用信息公示系统（行政处罚）")
+        return gr.Button(interactive=True), gr.Button(interactive=True), *dashboard
+
+    gsxt_lifecycle_outputs = [
+        gsxt_search_btn, gsxt_resume_btn, dashboard_state, dashboard_metrics,
+        task_state_html, activity_log, progress_html,
+    ]
+    for button, callback, resume in (
+        (gsxt_search_btn, search_gsxt_penalties, False),
+        (gsxt_resume_btn, resume_gsxt_penalties, True),
+    ):
+        started = button.click(
+            fn=(lambda text: begin_gsxt(text, True)) if resume else begin_gsxt,
+            inputs=company_input,
+            outputs=[company_input, *gsxt_lifecycle_outputs],
+            queue=False,
+            show_progress="hidden",
+        )
+        finished = started.then(
+            fn=callback,
+            inputs=company_input,
+            outputs=[gsxt_zip_file, gsxt_excel_file, gsxt_json_file, gsxt_run_status],
+            show_progress="full",
+            trigger_mode="once",
+            concurrency_limit=1,
+            concurrency_id="octo-search-gsxt",
+        )
+        finished.then(
+            fn=finish_gsxt,
+            inputs=[company_input, gsxt_run_status],
+            outputs=gsxt_lifecycle_outputs,
+            queue=False,
+            show_progress="hidden",
+        )
     _wire_search_event(
         button=serious_search_btn,
         callback=search_credit_china_serious,

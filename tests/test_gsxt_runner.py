@@ -1,9 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from runners.common.result_model import CheckStatus
+from runners.enterprise import gsxt_runner
 from runners.enterprise.gsxt_runner import (
     GsxtManualVerificationError,
     GsxtPageStructureError,
@@ -11,7 +13,6 @@ from runners.enterprise.gsxt_runner import (
     _click_subject_candidate,
     _open_required_detail_sections,
     _open_penalty_section,
-    _capture_system_clock_evidence,
     classify_gsxt_failure,
     classify_penalty_state,
     classify_gsxt_query_gate,
@@ -136,6 +137,11 @@ class GsxtSubjectResolutionTests(unittest.TestCase):
 class GsxtSubjectClickTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_dom_links_for_one_subject_are_clickable(self):
         page = type("Page", (), {})()
+        page.url = 'https://example.test/results'
+        async def navigate(**kwargs):
+            page.url = 'https://example.test/detail'
+        control = Mock(click=AsyncMock(side_effect=navigate))
+        page.locator = Mock(return_value=control)
         page.context = type("Context", (), {"pages": [page]})()
         page.evaluate = AsyncMock(return_value={
             "clicked": True,
@@ -154,6 +160,7 @@ class GsxtSubjectClickTests(unittest.IsolatedAsyncioTestCase):
         detail_page = await _click_subject_candidate(page, candidate)
 
         self.assertIs(detail_page, page)
+        control.click.assert_awaited_once_with(timeout=15_000)
         page.wait_for_load_state.assert_awaited_once_with(
             "domcontentloaded",
             timeout=60_000,
@@ -163,6 +170,7 @@ class GsxtSubjectClickTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_multiple_logical_links_are_not_clicked(self):
         page = type("Page", (), {})()
+        page.url = 'https://example.test/results'
         page.context = type("Context", (), {"pages": [page]})()
         page.evaluate = AsyncMock(return_value={
             "clicked": False,
@@ -425,63 +433,82 @@ class GsxtPenaltyEntryTests(unittest.IsolatedAsyncioTestCase):
         page.wait_for_timeout.assert_awaited_once_with(1_500)
 
 
-class GsxtSystemClockEvidenceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_captures_desktop_with_clock_as_separate_evidence(self):
-        page = type("Page", (), {})()
-        section = type("Section", (), {})()
-        section.count = AsyncMock(return_value=1)
-        section.is_visible = AsyncMock(return_value=True)
-        section.scroll_into_view_if_needed = AsyncMock()
-        page.locator = Mock(return_value=section)
-        page.bring_to_front = AsyncMock()
-        page.wait_for_timeout = AsyncMock()
-        page.url = "https://shiming.gsxt.gov.cn/detail"
+class GsxtEvidenceScreenshotTests(unittest.IsolatedAsyncioTestCase):
+    """每家企业只保存带证据头的整页截图；多页处罚逐页各存一张整页截图。"""
 
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "电脑时间现场.png"
-
-            def fake_capture(path):
-                Path(path).write_bytes(b"desktop-with-clock")
-
-            def fake_header(source, **kwargs):
-                Path(kwargs["output_path"]).write_bytes(
-                    Path(source).read_bytes()
-                )
-
-            with (
-                patch(
-                    "runners.enterprise.gsxt_runner.restore_browser_window",
-                    new=AsyncMock(return_value=True),
-                ) as restore,
-                patch(
-                    "runners.enterprise.gsxt_runner."
-                    "capture_full_screen_with_system_clock",
-                    side_effect=fake_capture,
-                ) as capture,
-                patch(
-                    "runners.enterprise.gsxt_runner.add_evidence_header",
-                    side_effect=fake_header,
-                ) as header,
-            ):
-                await _capture_system_clock_evidence(
-                    page,
-                    target,
-                    moment=type("Moment", (), {
-                        "display": "2026-07-25 23:59:59 +08:00"
-                    })(),
-                    company_name="甲公司",
-                )
-
-            self.assertTrue(target.exists())
-            self.assertEqual(target.read_bytes(), b"desktop-with-clock")
-            restore.assert_awaited_once()
-            capture.assert_called_once()
-            header.assert_called_once()
-            self.assertEqual(
-                header.call_args.kwargs["query_time"],
-                "2026-07-25 23:59:59 +08:00",
+    async def run_company(self, first_outcome, page_outcomes=()):
+        detail_page = SimpleNamespace(
+            url="https://shiming.gsxt.gov.cn/detail",
+            title=AsyncMock(return_value="国家企业信用信息公示系统"),
+        )
+        candidate = SubjectCandidate("甲公司", "91350100M000100Y43")
+        states = [({"signature": "first"}, first_outcome)] + [
+            ({"signature": f"page-{number}"}, outcome)
+            for number, outcome in enumerate(page_outcomes, start=1)
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch.multiple(
+            gsxt_runner,
+            prepare_gsxt_home=AsyncMock(),
+            _detect_login_or_verification=AsyncMock(return_value=False),
+            _find_home_search_input=AsyncMock(
+                return_value=SimpleNamespace(fill=AsyncMock())
+            ),
+            _find_search_control_near_input=AsyncMock(
+                return_value=SimpleNamespace(click=AsyncMock())
+            ),
+            wait_for_gsxt_subject_candidates=AsyncMock(
+                return_value=([candidate], False)
+            ),
+            resolve_subject_candidate=Mock(return_value=(candidate, (), "")),
+            _click_subject_candidate=AsyncMock(return_value=detail_page),
+            _verify_detail_subject=AsyncMock(),
+            _open_required_detail_sections=AsyncMock(),
+            wait_for_stable_penalty_state=AsyncMock(side_effect=states),
+            _capture_full_detail=AsyncMock(),
+            _capture_with_header=AsyncMock(),
+            _go_to_next_penalty_page=AsyncMock(),
+        ):
+            record, _, _, stop = await gsxt_runner.search_single_company(
+                page=SimpleNamespace(),
+                company_name="甲公司",
+                index=1,
+                total=1,
+                output_dir=Path(directory),
+                home_url=gsxt_runner.GSXT_URL,
             )
-            section.scroll_into_view_if_needed.assert_awaited_once()
+            full_page_paths = [
+                call.args[1]
+                for call in gsxt_runner._capture_full_detail.await_args_list
+            ] + [
+                call.args[1]
+                for call in gsxt_runner._capture_with_header.await_args_list
+            ]
+            self.page_turns = gsxt_runner._go_to_next_penalty_page.await_count
+        return record, stop, [path.name for path in full_page_paths]
+
+    async def test_no_hit_saves_only_one_full_page_screenshot(self):
+        record, stop, shots = await self.run_company(
+            gsxt_runner.PenaltyOutcome(CheckStatus.NO_HIT, 0, 0)
+        )
+        self.assertFalse(stop)
+        self.assertEqual(record.result_status, CheckStatus.NO_HIT)
+        self.assertEqual(shots, ["001_甲公司_国家企业信用信息公示系统.png"])
+        self.assertEqual(record.evidence_files, shots)
+        self.assertNotIn("电脑时间现场截图", record.extra_fields)
+
+    async def test_multi_page_hit_saves_a_full_page_per_page(self):
+        hit = gsxt_runner.PenaltyOutcome(CheckStatus.HIT, 12, 2)
+        record, _, shots = await self.run_company(hit, [hit, hit])
+        self.assertEqual(record.result_status, CheckStatus.HIT)
+        self.assertEqual(
+            shots,
+            [
+                "001_甲公司_国家企业信用信息公示系统.png",
+                "001_甲公司_国家企业信用信息公示系统_行政处罚_第002页_共002页.png",
+            ],
+        )
+        self.assertEqual(record.extra_fields["实际保存页数"], 2)
+        self.assertEqual(self.page_turns, 1)
 
 
 class GsxtPenaltyClassifierTests(unittest.TestCase):

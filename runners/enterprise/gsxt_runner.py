@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 from pathlib import Path
+import random
 import re
+import time
 import unicodedata
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from runners.common.browser_manager import restore_browser_window
 from runners.common.output_manager import (
     archive_output_dir,
     create_batch_output_dir,
@@ -24,10 +25,8 @@ from runners.common.runner_utils import (
     parse_keywords,
     safe_filename,
 )
-from runners.common.screenshot_manager import (
-    add_evidence_header,
-    capture_full_screen_with_system_clock,
-)
+from runners.common.screenshot_manager import add_evidence_header
+from runners.enterprise.gsxt_batch_state import GsxtBatchState
 from runners.enterprise.gsxt_home_health import (
     GsxtEnvironmentCheckFailedError,
     GsxtHomeLoginRequiredError,
@@ -54,6 +53,15 @@ STATE_TIMEOUT_MS = 45_000
 STATE_POLL_MS = 500
 STATE_STABLE_POLLS = 3
 CAPTCHA_WAIT_TIMEOUT_MS = 300_000
+COMPANY_TIMEOUT_SECONDS = 600
+DIAGNOSTIC_TIMEOUT_SECONDS = 10
+# 两家企业之间的随机停顿（秒）：尽量短，只为不让官网把连续查询判为高频访问。
+COMPANY_PAUSE_SECONDS = (5, 10)
+# 官网拒绝查询（空白页或 HTTP 4xx/5xx）后，冷却一段时间再自动重试当前企业。
+SEARCH_REJECTED_COOLDOWN_SECONDS = 120
+SEARCH_REJECTED_RETRIES = 1
+# 结果页持续空白多少次轮询（每次 0.5 秒）即视为官网拒绝。
+SEARCH_BLANK_POLLS = 6
 
 
 class GsxtError(RuntimeError):
@@ -62,6 +70,36 @@ class GsxtError(RuntimeError):
 
 class GsxtPageStructureError(GsxtError):
     """页面结构无法按已确认业务含义识别。"""
+
+
+class GsxtPageLoadTimeout(GsxtError):
+    """页面加载或读取超时，可以恢复首页后继续当前企业。"""
+
+
+class GsxtDetailNotReady(GsxtPageStructureError):
+    """详情内容或栏目入口尚未加载。"""
+
+
+class GsxtSearchRejectedError(GsxtError):
+    """官网拒绝了本次企业查询（结果页空白或返回 HTTP 4xx/5xx），可冷却后重试。"""
+
+
+async def _evaluate(page, *args):
+    # Playwright 的 evaluate 没有 timeout 参数；渲染进程卡住时也必须归还控制权。
+    deadline = time.monotonic() + STATE_TIMEOUT_MS / 1000
+    while True:
+        try:
+            return await asyncio.wait_for(page.evaluate(*args), max(.001, deadline - time.monotonic()))
+        except TimeoutError as exc:
+            raise GsxtPageLoadTimeout("页面读取超时，已暂停；恢复查询首页后点击「继续」。") from exc
+        except Exception as exc:
+            if not _is_transient_navigation_error(exc):
+                raise
+            if re.search(r"/(?:[^/?]*login|[^/?]*signin)", str(getattr(page, "url", "")), re.I):
+                raise GsxtLoginRequiredError("官网已跳转至登录页，当前企业进度已保留；重新登录并恢复首页后点击「继续」。") from exc
+            if time.monotonic() >= deadline:
+                raise GsxtPageLoadTimeout("页面持续跳转未完成，请恢复首页后继续。") from exc
+            await asyncio.sleep(STATE_POLL_MS / 1000)
 
 
 class GsxtLoginRequiredError(GsxtError):
@@ -84,6 +122,12 @@ def classify_gsxt_failure(
     exc: Exception,
 ) -> tuple[CheckStatus, str, bool]:
     """将技术/人工异常映射为标准结果；首页异常永远不是 NO_HIT。"""
+    if isinstance(exc, GsxtSearchRejectedError):
+        return CheckStatus.QUERY_FAILED, "SEARCH_REJECTED", True
+    if isinstance(exc, (GsxtPageLoadTimeout, TimeoutError)) or type(exc).__name__ == "TimeoutError":
+        return CheckStatus.QUERY_FAILED, "PAGE_LOAD_TIMEOUT", True
+    if type(exc).__name__ == "TargetClosedError" or "has been closed" in str(exc):
+        return CheckStatus.QUERY_FAILED, "BROWSER_DISCONNECTED", True
     if isinstance(exc, GsxtManualVerificationError):
         return CheckStatus.PENDING_MANUAL_REVIEW, exc.issue, True
     if isinstance(exc, (GsxtLoginRequiredError, GsxtHomeLoginRequiredError)):
@@ -108,7 +152,7 @@ def classify_gsxt_failure(
             "PAGE_STRUCTURE_CHANGED",
             True,
         )
-    return CheckStatus.QUERY_FAILED, "QUERY_EXECUTION_FAILED", False
+    return CheckStatus.QUERY_FAILED, "QUERY_EXECUTION_FAILED", True
 
 
 @dataclass(frozen=True)
@@ -220,6 +264,9 @@ def classify_penalty_state(state: dict[str, Any]) -> PenaltyOutcome | None:
             ("PAGE_STRUCTURE_CHANGED",),
             "未能可靠识别行政处罚板块结构。",
         )
+    if state.get("loading"):
+        # 表格仍显示“正在加载”时，占位内容不能作为判定依据。
+        return None
 
     result_count = state.get("result_count")
     total_pages = state.get("total_pages")
@@ -261,13 +308,19 @@ def classify_penalty_state(state: dict[str, Any]) -> PenaltyOutcome | None:
     return None
 
 
-async def export_gsxt_dom_diagnostic(
+async def export_gsxt_dom_diagnostic(page, stage, output_dir=None):
+    return await asyncio.wait_for(
+        _export_gsxt_dom_diagnostic(page, stage, output_dir), DIAGNOSTIC_TIMEOUT_SECONDS,
+    )
+
+
+async def _export_gsxt_dom_diagnostic(
     page,
     stage: str,
     output_dir: Path | None = None,
 ) -> Path:
     """导出公开 DOM 结构；不读取 Cookie、本地存储或账号密码。"""
-    payload = await page.evaluate(
+    payload = await _evaluate(page,
         r"""
         () => {
             const normalize = (value) => (value || "")
@@ -392,7 +445,7 @@ async def prepare_gsxt_home(page, home_url: str) -> None:
 
 async def _detect_login_or_verification(page) -> bool:
     return bool(
-        await page.evaluate(
+        await _evaluate(page,
             r"""
             () => {
                 const text = (
@@ -416,7 +469,7 @@ async def _detect_login_or_verification(page) -> bool:
 
 async def _detect_environment_check(page) -> bool:
     return bool(
-        await page.evaluate(
+        await _evaluate(page,
             r"""
             () => {
                 const text = `${document.title || ""} ${
@@ -431,11 +484,20 @@ async def _detect_environment_check(page) -> bool:
 
 
 def classify_gsxt_query_gate(snapshot: dict[str, Any]) -> str:
-    """区分验证码、登录失效与可继续查询；验证码优先。"""
+    """区分验证码、登录失效、官网拒绝查询与可继续查询；验证码优先。"""
     if bool(snapshot.get("captcha_required")):
         return "CAPTCHA_REQUIRED"
     if bool(snapshot.get("login_required")):
         return "LOGIN_REQUIRED"
+    if snapshot.get("search_page") and snapshot.get("ready_state") == "complete":
+        status = snapshot.get("response_status")
+        if isinstance(status, int) and status >= 400:
+            return "SEARCH_REJECTED"
+        if (
+            not snapshot.get("body_text_length")
+            and not snapshot.get("visible_element_count")
+        ):
+            return "SEARCH_BLANK"
     return ""
 
 
@@ -455,7 +517,7 @@ def _is_transient_navigation_error(exc: Exception) -> bool:
 
 async def inspect_gsxt_query_gate(page) -> dict[str, Any]:
     """只识别可见人工验证状态，不读取或尝试解答验证码。"""
-    return await page.evaluate(
+    return await _evaluate(page,
         r"""
         () => {
             const visible = (element) => Boolean(element && (
@@ -528,6 +590,18 @@ async def inspect_gsxt_query_gate(page) -> dict[str, Any]:
                 body_markers: captchaPhrases.filter(
                     (marker) => bodyText.includes(marker)
                 ).slice(0, 10),
+                // 官网拒绝查询时，结果页是 HTTP 4xx 的空白文档。
+                search_page: /\/corp-query-search/i.test(location.pathname),
+                ready_state: document.readyState,
+                response_status: (() => {
+                    const entry = performance.getEntriesByType(
+                        "navigation")[0];
+                    return entry && typeof entry.responseStatus === "number" &&
+                        entry.responseStatus > 0
+                        ? entry.responseStatus : null;
+                })(),
+                body_text_length: bodyText.length,
+                visible_element_count: visibleElements.length,
                 url: location.href,
                 title: document.title
             };
@@ -537,7 +611,7 @@ async def inspect_gsxt_query_gate(page) -> dict[str, Any]:
 
 
 async def _inspect_subject_candidates(page, expected_name: str):
-    return await page.evaluate(
+    return await _evaluate(page,
         r"""
         (expectedName) => {
             const normalize = (value) => (value || "")
@@ -621,6 +695,7 @@ async def wait_for_gsxt_subject_candidates(
     company_name: str,
     index: int,
     total: int,
+    status_callback=None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """自动等待人工验证放行和主体结果稳定；验证码期间绝不解析主体。"""
     _ = (index, total)
@@ -630,8 +705,15 @@ async def wait_for_gsxt_subject_candidates(
     last_signature = ""
     captcha_seen = False
     captcha_active = False
+    blank_polls = 0
+    result_deadline = time.monotonic() + STATE_TIMEOUT_MS / 1000
+    captcha_deadline = None
 
     while result_elapsed_ms <= STATE_TIMEOUT_MS:
+        if captcha_active and captcha_deadline is not None and time.monotonic() >= captcha_deadline:
+            raise GsxtManualVerificationError("CAPTCHA_MANUAL_TIMEOUT", "人工验证等待超时，请处理验证后点击「继续」。")
+        if not captcha_active and time.monotonic() >= result_deadline:
+            break
         try:
             if await _detect_environment_check(page):
                 await validate_gsxt_home(page)
@@ -654,11 +736,28 @@ async def wait_for_gsxt_subject_candidates(
             continue
 
         gate_state = classify_gsxt_query_gate(gate)
+        if gate_state == "SEARCH_BLANK":
+            blank_polls += 1
+            if blank_polls >= SEARCH_BLANK_POLLS:
+                gate_state = "SEARCH_REJECTED"
+        else:
+            blank_polls = 0
+        if gate_state == "SEARCH_REJECTED":
+            status = gate.get("response_status")
+            raise GsxtSearchRejectedError(
+                "官网拒绝了本次查询，结果页为空白"
+                + (f"（HTTP {status}）" if status else "")
+                + "。这通常是官网风控或临时故障，不代表企业不存在。"
+            )
         if gate_state == "LOGIN_REQUIRED":
             raise GsxtLoginRequiredError(
                 "提交企业查询后登录状态失效，请重新登录后再启动批次。"
             )
         if gate_state == "CAPTCHA_REQUIRED":
+            if not captcha_active:
+                captcha_deadline = time.monotonic() + CAPTCHA_WAIT_TIMEOUT_MS / 1000
+                if status_callback:
+                    status_callback("等待人工验证码：请在专用 Edge 中完成，验证后自动继续")
             captcha_seen = True
             captcha_active = True
             stable_polls = 0
@@ -677,7 +776,10 @@ async def wait_for_gsxt_subject_candidates(
             # 只以页面状态为准：验证码消失后重新给结果页完整的稳定等待时间，
             # 无需用户返回 Gradio 再确认。
             captcha_active = False
+            if status_callback:
+                status_callback("验证码已通过，等待企业查询结果")
             result_elapsed_ms = 0
+            result_deadline = time.monotonic() + STATE_TIMEOUT_MS / 1000
             stable_polls = 0
             last_signature = ""
 
@@ -716,7 +818,7 @@ async def wait_for_gsxt_subject_candidates(
                 "CAPTCHA_NOT_CLEARED",
                 "验证码仍未消失，未读取主体或生成业务结论。",
             )
-    return [], captcha_seen
+    raise GsxtPageLoadTimeout("查询结果未在规定时间内加载，未据此判断企业不存在；恢复查询首页后点击「继续」。")
 
 
 async def _click_subject_candidate(
@@ -724,7 +826,8 @@ async def _click_subject_candidate(
     candidate: SubjectCandidate,
 ) -> Any:
     before_pages = list(page.context.pages)
-    clicked = await page.evaluate(
+    original_url = page.url
+    clicked = await _evaluate(page,
         r"""
         ({expectedName, expectedCode, expectedHref}) => {
             const normalize = (value) => (value || "")
@@ -789,7 +892,9 @@ async def _click_subject_candidate(
                     dom_count: domCount
                 };
             }
-            groups[0][0].click();
+            document.querySelectorAll('[data-octo-gsxt-subject-target]')
+                .forEach((node) => node.removeAttribute('data-octo-gsxt-subject-target'));
+            groups[0][0].setAttribute('data-octo-gsxt-subject-target', 'true');
             return {
                 clicked: true,
                 logical_count: 1,
@@ -810,19 +915,33 @@ async def _click_subject_candidate(
             f"DOM 节点数量为 {clicked.get('dom_count', 0)}。"
         )
 
-    await page.wait_for_timeout(2_500)
-    new_pages = [item for item in page.context.pages if item not in before_pages]
-    detail_page = new_pages[-1] if new_pages else page
+    # 真实浏览器点击产生用户手势；DOM click() 可能被弹窗限制拦住。
+    await page.locator('[data-octo-gsxt-subject-target="true"]').click(timeout=15_000)
+    deadline = time.monotonic() + STATE_TIMEOUT_MS / 1000
+    while True:
+        new_pages = [item for item in page.context.pages if item not in before_pages and not item.is_closed()]
+        if new_pages:
+            detail_page = new_pages[-1]
+            await detail_page.wait_for_url(lambda url: str(url) not in {'', 'about:blank'}, timeout=STATE_TIMEOUT_MS)
+            break
+        if page.url != original_url:
+            detail_page = page
+            break
+        if time.monotonic() >= deadline:
+            raise GsxtPageLoadTimeout("点击企业后未打开详情页，请检查浏览器是否拦截了弹出窗口，再恢复首页继续。")
+        await asyncio.sleep(STATE_POLL_MS / 1000)
     await detail_page.wait_for_load_state("domcontentloaded", timeout=60_000)
     await detail_page.bring_to_front()
     return detail_page
 
 
-async def _verify_detail_subject(
+async def _inspect_detail_subject(
     page,
     candidate: SubjectCandidate,
 ) -> None:
-    verified = await page.evaluate(
+    if re.search(r"/(?:[^/?]*login|[^/?]*signin)", str(getattr(page, "url", "")), re.I):
+        raise GsxtLoginRequiredError("打开企业详情时登录已失效；重新登录并恢复首页后点击「继续」。")
+    verified = await _evaluate(page,
         r"""
         ({expectedName, expectedCode}) => {
             const normalize = (value) => (value || "")
@@ -845,13 +964,34 @@ async def _verify_detail_subject(
         },
     )
     if not verified.get("name") or not verified.get("code"):
-        raise GsxtPageStructureError(
+        raise GsxtDetailNotReady(
             "详情页企业名称或统一社会信用代码与搜索结果不一致。"
         )
 
 
+async def _wait_for_detail_readiness(operation):
+    deadline = time.monotonic() + STATE_TIMEOUT_MS / 1000
+    while True:
+        try:
+            return await asyncio.wait_for(operation(), max(0.001, deadline - time.monotonic()))
+        except GsxtDetailNotReady as exc:
+            if time.monotonic() >= deadline:
+                raise GsxtPageLoadTimeout(str(exc)) from exc
+            await asyncio.sleep(STATE_POLL_MS / 1000)
+        except TimeoutError as exc:
+            raise GsxtPageLoadTimeout("企业详情加载超时；恢复查询首页后点击「继续」。") from exc
+
+
+async def _verify_detail_subject(page, candidate):
+    await _wait_for_detail_readiness(lambda: _inspect_detail_subject(page, candidate))
+
+
 async def _open_detail_section(page, expected_label: str) -> None:
-    resolution = await page.evaluate(
+    await _wait_for_detail_readiness(lambda: _try_open_detail_section(page, expected_label))
+
+
+async def _try_open_detail_section(page, expected_label: str) -> None:
+    resolution = await _evaluate(page,
         r"""
         (expectedLabel) => {
             const normalize = (value) => (value || "")
@@ -966,7 +1106,8 @@ async def _open_detail_section(page, expected_label: str) -> None:
         expected_label,
     )
     if not resolution.get("clicked"):
-        raise GsxtPageStructureError(
+        error_type = GsxtDetailNotReady if resolution.get("logical_count", 0) == 0 else GsxtPageStructureError
+        raise error_type(
             f"详情页无法唯一定位“{expected_label}”入口："
             f"逻辑目标数量为 {resolution.get('logical_count', 0)}，"
             f"可见控件数量为 {resolution.get('dom_count', 0)}。"
@@ -986,7 +1127,7 @@ async def _open_required_detail_sections(page) -> None:
 
 
 async def inspect_penalty_section(page) -> dict[str, Any]:
-    return await page.evaluate(
+    return await _evaluate(page,
         r"""
         () => {
             const normalize = (value) => (value || "")
@@ -1001,6 +1142,14 @@ async def inspect_penalty_section(page) -> dict[str, Any]:
                 "安全验证", "访问验证"
             ].some((marker) => bodyText.includes(marker));
 
+            // 表格为空时 DataTables 会渲染一行“暂无……”占位行，它不是处罚记录。
+            const isPlaceholderRow = (row) => {
+                const cells = row.querySelectorAll("td");
+                if (cells.length !== 1) return false;
+                return cells[0].classList.contains("dataTables_empty") ||
+                    /^(暂无|没有)/.test(normalize(cells[0].innerText ||
+                        cells[0].textContent));
+            };
             const headings = Array.from(document.querySelectorAll("body *"))
                 .filter((element) => visible(element) &&
                     normalize(element.innerText || element.textContent) ===
@@ -1011,10 +1160,11 @@ async def inspect_penalty_section(page) -> dict[str, Any]:
                 for (let depth = 0; current && depth < 8; depth += 1) {
                     const rows = Array.from(current.querySelectorAll("tr"))
                         .filter(visible)
-                        .filter((row) => row.querySelectorAll("td").length > 0);
+                        .filter((row) => row.querySelectorAll("td").length > 0)
+                        .filter((row) => !isPlaceholderRow(row));
                     const text = normalize(current.innerText || current.textContent);
                     const hasResultMeaning = rows.length > 0 ||
-                        /共\s*\d+\s*(条|页)/.test(text) ||
+                        /共\s*(查询到)?\s*\d+\s*(条|页)/.test(text) ||
                         /(暂无|没有).*?(处罚|数据|信息)/.test(text);
                     if (hasResultMeaning) {
                         candidates.push({element: current, rows, text, depth});
@@ -1046,8 +1196,13 @@ async def inspect_penalty_section(page) -> dict[str, Any]:
             selected.element.setAttribute(
                 "data-octo-gsxt-penalty-section", "true");
 
-            const countMatch = selected.text.match(/共\s*(\d+)\s*条/);
+            // 新版页面写作“共 查询到 N 条记录 共 M 页”，旧版为“共 N 条”。
+            const countMatch = selected.text.match(
+                /共\s*(?:查询到)?\s*(\d+)\s*条/);
             const pagesMatch = selected.text.match(/共\s*(\d+)\s*页/);
+            const loading = Array.from(selected.element.querySelectorAll(
+                ".dataTables_processing"
+            )).some(visible);
             const active = selected.element.querySelector(
                 "[aria-current='page'], .active, .current"
             );
@@ -1080,6 +1235,7 @@ async def inspect_penalty_section(page) -> dict[str, Any]:
                     ? Number.parseInt(activeMatch[0], 10)
                     : (totalPages === 1 ? 1 : null),
                 explicit_no_hit: explicitNoHit,
+                loading,
                 signature: JSON.stringify({
                     rowTexts, resultCount, totalPages,
                     current: activeMatch ? activeMatch[0] : ""
@@ -1092,18 +1248,24 @@ async def inspect_penalty_section(page) -> dict[str, Any]:
 
 async def wait_for_stable_penalty_state(page) -> tuple[dict[str, Any], PenaltyOutcome]:
     elapsed = 0
+    deadline = time.monotonic() + STATE_TIMEOUT_MS / 1000
     last_signature = None
     stable = 0
-    while elapsed <= STATE_TIMEOUT_MS:
+    state = {}
+    while elapsed <= STATE_TIMEOUT_MS and time.monotonic() <= deadline:
         state = await inspect_penalty_section(page)
         outcome = classify_penalty_state(state)
         signature = state.get("signature")
         if outcome is not None:
-            if outcome.status in {
-                CheckStatus.QUERY_FAILED,
-                CheckStatus.PENDING_MANUAL_REVIEW,
-            }:
+            if "LOGIN_REQUIRED" in outcome.issues:
                 return state, outcome
+            if outcome.status in {CheckStatus.QUERY_FAILED, CheckStatus.PENDING_MANUAL_REVIEW}:
+                # 页面框架先出现、数据稍后返回时，不能立即判成结构或记录数异常。
+                last_signature = None
+                stable = 0
+                await page.wait_for_timeout(STATE_POLL_MS)
+                elapsed += STATE_POLL_MS
+                continue
             if signature and signature == last_signature:
                 stable += 1
             else:
@@ -1117,7 +1279,7 @@ async def wait_for_stable_penalty_state(page) -> tuple[dict[str, Any], PenaltyOu
         await page.wait_for_timeout(STATE_POLL_MS)
         elapsed += STATE_POLL_MS
     return (
-        await inspect_penalty_section(page),
+        state,
         PenaltyOutcome(
             CheckStatus.PENDING_MANUAL_REVIEW,
             None,
@@ -1129,20 +1291,20 @@ async def wait_for_stable_penalty_state(page) -> tuple[dict[str, Any], PenaltyOu
 
 
 async def slow_scroll_full_page(page) -> None:
-    await page.evaluate("window.scrollTo(0, 0)")
+    await _evaluate(page, "window.scrollTo(0, 0)")
     previous_height = 0
     stable_height_polls = 0
     position = 0
     for _ in range(240):
-        height = int(await page.evaluate("document.documentElement.scrollHeight"))
-        viewport = int(await page.evaluate("window.innerHeight"))
+        height = int(await _evaluate(page, "document.documentElement.scrollHeight"))
+        viewport = int(await _evaluate(page, "window.innerHeight"))
         if height == previous_height:
             stable_height_polls += 1
         else:
             stable_height_polls = 0
             previous_height = height
         position = min(position + max(360, viewport // 2), height)
-        await page.evaluate("value => window.scrollTo(0, value)", position)
+        await _evaluate(page, "value => window.scrollTo(0, value)", position)
         await page.wait_for_timeout(300)
         if position >= height - viewport and stable_height_polls >= 3:
             break
@@ -1151,19 +1313,21 @@ async def slow_scroll_full_page(page) -> None:
     await page.wait_for_timeout(800)
 
 
-async def _capture_with_header(
+async def _capture_with_header(page, path, **kwargs):
+    return await asyncio.wait_for(
+        _capture_with_header_impl(page, path, **kwargs), 30,
+    )
+
+
+async def _capture_with_header_impl(
     page,
     path: Path,
     *,
     moment: QueryMoment,
     company_name: str,
-    locator=None,
 ) -> None:
     raw_path = path.with_name(path.stem + "_raw.png")
-    if locator is None:
-        await page.screenshot(path=str(raw_path), full_page=True)
-    else:
-        await locator.screenshot(path=str(raw_path))
+    await page.screenshot(path=str(raw_path), full_page=True)
     add_evidence_header(
         raw_path,
         query_item=GSXT_QUERY_ITEM,
@@ -1191,69 +1355,8 @@ async def _capture_full_detail(
     )
 
 
-async def _capture_system_clock_evidence(
-    page,
-    path: Path,
-    *,
-    moment: QueryMoment,
-    company_name: str,
-) -> None:
-    """保存含浏览器外框及右上角系统时间的独立桌面现场证据。"""
-    raw_path = path.with_name(path.stem + "_raw.png")
-    try:
-        await restore_browser_window(
-            page,
-            width=1440,
-            height=1000,
-            left=30,
-            top=25,
-        )
-        section = page.locator(
-            "[data-octo-gsxt-penalty-section='true']"
-        )
-        if await section.count() == 1 and await section.is_visible():
-            await section.scroll_into_view_if_needed()
-        await page.bring_to_front()
-        await page.wait_for_timeout(800)
-        await asyncio.to_thread(
-            capture_full_screen_with_system_clock,
-            raw_path,
-        )
-        add_evidence_header(
-            raw_path,
-            query_item=GSXT_QUERY_ITEM,
-            company_name=company_name,
-            query_time=moment.display,
-            source_url=page.url,
-            output_path=path,
-        )
-    finally:
-        raw_path.unlink(missing_ok=True)
-
-
-async def _capture_penalty_section(
-    page,
-    path: Path,
-    *,
-    moment: QueryMoment,
-    company_name: str,
-) -> None:
-    section = page.locator("[data-octo-gsxt-penalty-section='true']")
-    if await section.count() != 1 or not await section.is_visible():
-        raise GsxtPageStructureError("行政处罚板块截图区域无法唯一确定。")
-    await section.scroll_into_view_if_needed()
-    await page.wait_for_timeout(500)
-    await _capture_with_header(
-        page,
-        path,
-        moment=moment,
-        company_name=company_name,
-        locator=section,
-    )
-
-
 async def _go_to_next_penalty_page(page, previous_signature: str) -> None:
-    clicked = await page.evaluate(
+    clicked = await _evaluate(page,
         r"""
         () => {
             const root = document.querySelector(
@@ -1312,18 +1415,13 @@ async def search_single_company(
     *,
     home_url: str,
     reuse_current_home: bool = False,
+    status_callback=None,
 ) -> tuple[SearchRecord, dict[str, Any], str, bool]:
     moment = QueryMoment.now()
     detail_path = output_dir / company_screenshot_filename(
         index,
         company_name,
         GSXT_OUTPUT_NAME,
-    )
-    system_clock_path = output_dir / company_screenshot_filename(
-        index,
-        company_name,
-        GSXT_OUTPUT_NAME,
-        detail="电脑时间现场",
     )
     failure_path = output_dir / company_screenshot_filename(
         index,
@@ -1347,8 +1445,6 @@ async def search_single_company(
             "分页是否完整": False,
             "查询时间标识": moment.file_token,
             "人工验证码状态": "未触发",
-            "电脑时间现场截图": "",
-            "电脑时间现场截图状态": "尚未生成",
             "备注": "",
         },
     )
@@ -1357,7 +1453,6 @@ async def search_single_company(
     stop_batch = False
     detail_page = page
     captcha_seen = False
-    system_clock_capture_error = ""
 
     try:
         if reuse_current_home:
@@ -1371,12 +1466,15 @@ async def search_single_company(
         search_button = await _find_search_control_near_input(search_input)
         await search_input.fill(company_name)
         await search_button.click()
+        if status_callback:
+            status_callback("等待企业查询结果")
         raw_candidates, captcha_seen = (
             await wait_for_gsxt_subject_candidates(
                 page=page,
                 company_name=company_name,
                 index=index,
                 total=total,
+                status_callback=status_callback,
             )
         )
         if captcha_seen:
@@ -1429,6 +1527,8 @@ async def search_single_company(
             )
 
         detail_page = await _click_subject_candidate(page, candidate)
+        if status_callback:
+            status_callback("等待企业详情和行政处罚信息加载")
         await _verify_detail_subject(detail_page, candidate)
         await _open_required_detail_sections(detail_page)
         state, outcome = await wait_for_stable_penalty_state(detail_page)
@@ -1453,7 +1553,7 @@ async def search_single_company(
             CheckStatus.QUERY_FAILED,
             CheckStatus.PENDING_MANUAL_REVIEW,
         }:
-            if "LOGIN_REQUIRED" in outcome.issues:
+            if "LOGIN_REQUIRED" in outcome.issues or "RESULT_STATE_TIMEOUT" in outcome.issues:
                 stop_batch = True
             record.set_check_result(
                 outcome.status,
@@ -1503,6 +1603,7 @@ async def search_single_company(
                 stop_batch,
             )
 
+        # 每家只保存带证据头的整页截图；它同时覆盖行政处罚板块的第 1 页。
         await _capture_full_detail(
             detail_page,
             detail_path,
@@ -1514,61 +1615,20 @@ async def search_single_company(
             {
                 "file": detail_path.name,
                 "type": "company_detail_full_page",
-                "page": None,
+                "page": 1 if outcome.status is CheckStatus.HIT else None,
                 "url": detail_page.url,
                 "query_time": moment.display,
             }
         )
-        try:
-            await _capture_system_clock_evidence(
-                detail_page,
-                system_clock_path,
-                moment=moment,
-                company_name=company_name,
-            )
-            evidence.append(system_clock_path.name)
-            page_evidence.append(
-                {
-                    "file": system_clock_path.name,
-                    "type": "system_screen_with_computer_clock",
-                    "page": None,
-                    "url": detail_page.url,
-                    "query_time": moment.display,
-                }
-            )
-        except Exception as capture_error:
-            system_clock_capture_error = (
-                f"{type(capture_error).__name__}: {capture_error}"
-            )
 
         saved_pages = 0
-        if outcome.status is CheckStatus.NO_HIT:
-            empty_path = output_dir / company_screenshot_filename(
-                index,
-                company_name,
-                GSXT_OUTPUT_NAME,
-                detail="行政处罚_明确无记录",
-            )
-            await _capture_penalty_section(
-                detail_page,
-                empty_path,
-                moment=moment,
-                company_name=company_name,
-            )
-            evidence.append(empty_path.name)
-            page_evidence.append(
-                {
-                    "file": empty_path.name,
-                    "type": "administrative_penalty_section",
-                    "page": 0,
-                    "url": detail_page.url,
-                    "query_time": moment.display,
-                }
-            )
-        else:
+        if outcome.status is CheckStatus.HIT:
             expected_pages = int(outcome.total_pages or 0)
             seen_signatures: set[str] = set()
+            signature = ""
             for page_number in range(1, expected_pages + 1):
+                if page_number > 1:
+                    await _go_to_next_penalty_page(detail_page, signature)
                 state, page_outcome = await wait_for_stable_penalty_state(
                     detail_page
                 )
@@ -1582,34 +1642,34 @@ async def search_single_company(
                         f"第 {page_number} 页内容为空或与前页重复。"
                     )
                 seen_signatures.add(signature)
-                section_path = output_dir / company_screenshot_filename(
-                    index,
-                    company_name,
-                    GSXT_OUTPUT_NAME,
-                    detail=(
-                        f"行政处罚_第{page_number:03d}页_"
-                        f"共{expected_pages:03d}页"
-                    ),
-                )
-                await _capture_penalty_section(
-                    detail_page,
-                    section_path,
-                    moment=moment,
-                    company_name=company_name,
-                )
-                evidence.append(section_path.name)
-                page_evidence.append(
-                    {
-                        "file": section_path.name,
-                        "type": "administrative_penalty_section",
-                        "page": page_number,
-                        "url": detail_page.url,
-                        "query_time": moment.display,
-                    }
-                )
+                if page_number > 1:
+                    # 翻页后的处罚记录同样以整页截图保存。
+                    page_path = output_dir / company_screenshot_filename(
+                        index,
+                        company_name,
+                        GSXT_OUTPUT_NAME,
+                        detail=(
+                            f"行政处罚_第{page_number:03d}页_"
+                            f"共{expected_pages:03d}页"
+                        ),
+                    )
+                    await _capture_with_header(
+                        detail_page,
+                        page_path,
+                        moment=moment,
+                        company_name=company_name,
+                    )
+                    evidence.append(page_path.name)
+                    page_evidence.append(
+                        {
+                            "file": page_path.name,
+                            "type": "company_detail_full_page",
+                            "page": page_number,
+                            "url": detail_page.url,
+                            "query_time": moment.display,
+                        }
+                    )
                 saved_pages += 1
-                if page_number < expected_pages:
-                    await _go_to_next_penalty_page(detail_page, signature)
 
             if saved_pages != expected_pages:
                 raise GsxtPaginationIncompleteError(
@@ -1622,8 +1682,6 @@ async def search_single_company(
             if captcha_seen
             else []
         )
-        if system_clock_capture_error:
-            result_issues.append("SYSTEM_CLOCK_EVIDENCE_CAPTURE_FAILED")
         record.set_check_result(
             outcome.status,
             check_type=GSXT_CHECK_TYPE,
@@ -1641,16 +1699,6 @@ async def search_single_company(
                 "人工完成后自动放行"
                 if captcha_seen
                 else "未触发"
-            ),
-            电脑时间现场截图=(
-                system_clock_path.name
-                if not system_clock_capture_error
-                else ""
-            ),
-            电脑时间现场截图状态=(
-                "已保存（含浏览器外框及右上角系统时间）"
-                if not system_clock_capture_error
-                else f"保存失败：{system_clock_capture_error}"
             ),
             备注=outcome.detail,
             证据明细=json.dumps(page_evidence, ensure_ascii=False),
@@ -1698,8 +1746,7 @@ async def search_single_company(
         record.checked_at = moment.display
         record.set_extra(
             实际保存页数=sum(
-                item.get("type") == "administrative_penalty_section"
-                for item in page_evidence
+                1 for item in page_evidence if item.get("page")
             ),
             分页是否完整=False,
             人工验证码状态=(
@@ -1723,77 +1770,202 @@ async def search_single_company(
         )
 
 
-async def run_gsxt_penalty_batch_with_page(
-    page,
-    company_names_text: str,
-):
-    company_names = parse_keywords(company_names_text)
-    if not company_names:
-        return None, None, None, "请输入至少一个公司名称。"
-
-    output_dir = create_batch_output_dir(GSXT_OUTPUT_NAME)
-    records: list[SearchRecord] = []
-    json_results: list[dict[str, Any]] = []
-    statuses: list[str] = []
-    stopped = False
-    home_url = page.url
-
-    if not is_gsxt_query_home_url(home_url):
-        return (
-            None,
-            None,
-            None,
-            "GSXT 批量任务未启动：当前接管页面不是已确认的查询首页。",
+def export_gsxt_batch(state: GsxtBatchState):
+    """导出同一批次的最新记录；导出失败也保留可继续的断点。"""
+    entries = [state.entries[i] for i in sorted(state.entries)]
+    records = [entry.record for entry in entries]
+    excel_path = json_path = zip_path = None
+    export_errors = []
+    try:
+        excel_path = write_records_to_excel(
+            records, state.output_dir / "GSXT行政处罚信息检索记录.xlsx",
         )
-
-    for index, company_name in enumerate(company_names, start=1):
-        record, json_result, status_text, stop_batch = (
-            await search_single_company(
-                page=page,
-                company_name=company_name,
-                index=index,
-                total=len(company_names),
-                output_dir=output_dir,
-                home_url=home_url,
-                reuse_current_home=(index == 1),
-            )
+    except Exception as exc:
+        export_errors.append(f"Excel 导出失败：{exc}")
+    try:
+        json_path = write_results_to_json(
+            [entry.json_result for entry in entries],
+            state.output_dir / "GSXT行政处罚信息检索结果.json",
         )
-        records.append(record)
-        json_results.append(json_result)
-        statuses.append(status_text)
-        if stop_batch:
-            stopped = True
-            break
-
-    excel_path = write_records_to_excel(
-        records,
-        output_dir / "GSXT行政处罚信息检索记录.xlsx",
-    )
-    json_path = write_results_to_json(
-        json_results,
-        output_dir / "GSXT行政处罚信息检索结果.json",
-    )
-    zip_path = archive_output_dir(output_dir, include_root=True)
+    except Exception as exc:
+        export_errors.append(f"JSON 导出失败：{exc}")
+    # 有失败的汇总文件时不提供可能包含旧台账的 ZIP。
+    if not export_errors:
+        try:
+            zip_path = archive_output_dir(state.output_dir, include_root=True)
+        except Exception as exc:
+            export_errors.append(f"ZIP 导出失败：{exc}")
     counts = Counter(
-        record.result_status.value
-        for record in records
+        record.result_status.value for record in records
         if record.result_status is not None
     )
-    stop_note = (
-        "\n检测到登录/验证失效或页面结构变化，已停止剩余企业。"
-        if stopped
-        else ""
-    )
+    pending = state.pending_indices
+    if pending:
+        next_index = pending[0]
+        note = (
+            f"尚有 {len(pending)} 家未完成；下一家为【{next_index}/{len(state.company_names)}】"
+            f"{state.company_names[next_index - 1]}。\n"
+            "请在专用 Edge 中恢复查询首页、完成登录或验证码，再点击「继续」。"
+        )
+    else:
+        note = "本批次已处理完毕；待人工复核的业务结果仍需人工核对。"
+    if state.last_error:
+        note += f"\n暂停原因：{state.last_error}"
+    if export_errors:
+        note += "\n" + "\n".join(export_errors)
+        note += "\n进度已保存；解决文件占用或磁盘问题后点击「继续」可重新导出。"
     message = (
-        "国家企业信用信息公示系统—行政处罚信息批量检索完成。\n"
+        "国家企业信用信息公示系统—行政处罚信息本轮批量检索完成。\n"
+        f"原批次企业数：{len(state.company_names)} 家\n"
         f"共生成：{len(records)} 条记录\n"
         f"HIT：{counts[CheckStatus.HIT.value]} 条\n"
         f"NO_HIT：{counts[CheckStatus.NO_HIT.value]} 条\n"
         f"QUERY_FAILED：{counts[CheckStatus.QUERY_FAILED.value]} 条\n"
-        "PENDING_MANUAL_REVIEW："
-        f"{counts[CheckStatus.PENDING_MANUAL_REVIEW.value]} 条\n"
-        f"保存目录：{output_dir}\n"
-        f"压缩包：{zip_path}{stop_note}\n\n"
-        + "\n".join(statuses)
+        f"PENDING_MANUAL_REVIEW：{counts[CheckStatus.PENDING_MANUAL_REVIEW.value]} 条\n"
+        f"保存目录：{state.output_dir}\n{note}\n\n"
+        + "\n".join(entry.status_text for entry in entries)
     )
     return zip_path, excel_path, json_path, message
+
+
+async def _wait_with_countdown(seconds: float, notify, message: str) -> None:
+    """等待期间每 5 秒刷新一次剩余时间，让界面不像卡住。"""
+    remaining = float(seconds)
+    while remaining > 0:
+        if notify is not None:
+            notify(f"{message}（约 {int(remaining + 0.999)} 秒）")
+        step = min(5.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+
+
+async def _search_company_with_rejection_retry(
+    *,
+    page,
+    company_name: str,
+    index: int,
+    total: int,
+    output_dir: Path,
+    home_url: str,
+    reuse_current_home: bool,
+    status_callback,
+):
+    """官网拒绝查询时冷却后自动重试当前企业，其余结果原样返回。"""
+    for attempt in range(SEARCH_REJECTED_RETRIES + 1):
+        result = await asyncio.wait_for(search_single_company(
+            page=page,
+            company_name=company_name,
+            index=index,
+            total=total,
+            output_dir=output_dir,
+            home_url=home_url,
+            reuse_current_home=reuse_current_home and attempt == 0,
+            status_callback=status_callback,
+        ), timeout=COMPANY_TIMEOUT_SECONDS)
+        record = result[0]
+        if (
+            "SEARCH_REJECTED" not in record.issues
+            or attempt == SEARCH_REJECTED_RETRIES
+        ):
+            return result
+        # 被拒那次只留下空白页现场；重试前删掉，避免与重试结果混在一起。
+        for name in record.evidence_files:
+            (output_dir / name).unlink(missing_ok=True)
+        await _wait_with_countdown(
+            SEARCH_REJECTED_COOLDOWN_SECONDS,
+            status_callback,
+            "官网拒绝了本次查询（空白页），冷却后自动重试",
+        )
+    return result
+
+
+async def run_gsxt_penalty_batch_with_page(
+    page,
+    company_names_text: str,
+    *,
+    batch_state: GsxtBatchState | None = None,
+    progress_callback=None,
+):
+    company_names = parse_keywords(company_names_text)
+    if not company_names:
+        return None, None, None, "请输入至少一个公司名称。"
+    if batch_state is not None and company_names != batch_state.company_names:
+        return None, None, None, "继续时的企业清单与原批次不同，未执行查询。"
+    if batch_state is not None and not batch_state.pending_indices:
+        return export_gsxt_batch(batch_state)
+
+    home_url = page.url
+    if not is_gsxt_query_home_url(home_url):
+        return (
+            None, None, None,
+            "GSXT 批量任务未启动：当前接管页面不是已确认的查询首页。",
+        )
+    state = batch_state or GsxtBatchState(
+        create_batch_output_dir(GSXT_OUTPUT_NAME), company_names, home_url,
+    )
+    state.home_url = home_url
+    state.phase = "running"
+    state.last_error = ""
+    state.save()
+    # 每次点击只尝试当前待处理清单一次，避免故障企业无限自动重试。
+    pending = state.pending_indices
+    try:
+        for position, index in enumerate(pending):
+            company_name = state.company_names[index - 1]
+            state.current_index = index
+            state.save()
+            if progress_callback is not None:
+                progress_callback(position, len(pending), f"【{index}/{len(company_names)}】{company_name}")
+            notify = (
+                lambda detail: progress_callback(position, len(pending), f"【{index}/{len(company_names)}】{company_name}：{detail}")
+            ) if progress_callback is not None else None
+            try:
+                record, json_result, status_text, stop_batch = await _search_company_with_rejection_retry(
+                    page=page,
+                    company_name=company_name,
+                    index=index,
+                    total=len(company_names),
+                    output_dir=state.output_dir,
+                    home_url=home_url,
+                    reuse_current_home=(position == 0),
+                    status_callback=notify,
+                )
+            except TimeoutError:
+                state.phase = "paused"
+                state.last_error = f"【{index}/{len(company_names)}】{company_name}：本次查询长时间未完成，已暂停并保存进度。恢复查询首页后点击「继续」。"
+                state.save()
+                break
+            except Exception as exc:
+                # 包括未进入单企业异常处理的错误；保留该企业为待处理。
+                state.phase = "paused"
+                state.last_error = f"【{index}/{len(company_names)}】{company_name}：{type(exc).__name__}: {exc}"
+                state.save()
+                break
+            state.record_result(record, json_result, status_text, stop_batch)
+            state.current_index = None
+            state.save()
+            if stop_batch:
+                state.phase = "paused"
+                state.last_error = status_text
+                break
+            if position < len(pending) - 1:
+                await _wait_with_countdown(
+                    random.uniform(*COMPANY_PAUSE_SECONDS),
+                    notify,
+                    "已完成，稍停后查询下一家",
+                )
+        else:
+            state.phase = "paused" if state.pending_indices else "completed"
+    except asyncio.CancelledError:
+        state.phase = "paused"
+        state.last_error = "任务已中断，已保存进度，可点击「继续」。"
+        state.save()
+        raise
+    except Exception as exc:
+        state.phase = "paused"
+        state.last_error = f"{type(exc).__name__}: {exc}"
+        state.save()
+    state.save()
+    if progress_callback is not None:
+        progress_callback(len(pending), len(pending), "本轮结束，正在整理已保存的结果")
+    return export_gsxt_batch(state)

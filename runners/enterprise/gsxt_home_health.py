@@ -1,5 +1,6 @@
 """GSXT 首页健康检查、诊断留痕与有限恢复。"""
 
+import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -196,8 +197,8 @@ async def select_user_gsxt_home_page(context):
     visible_pages = []
     for page in pages:
         try:
-            visibility = await page.evaluate(
-                "() => document.visibilityState"
+            visibility = await asyncio.wait_for(
+                page.evaluate("() => document.visibilityState"), 10,
             )
         except Exception:
             visibility = ""
@@ -318,6 +319,10 @@ def classify_gsxt_home_snapshot(
 
 
 async def inspect_gsxt_home_dom(page) -> dict[str, Any]:
+    return await asyncio.wait_for(_inspect_gsxt_home_dom(page), 45)
+
+
+async def _inspect_gsxt_home_dom(page) -> dict[str, Any]:
     """一次性读取首页健康指标，不依赖 networkidle。"""
     payload = await page.evaluate(
         r"""
@@ -566,7 +571,7 @@ class GsxtHomeDiagnosticSession:
             )
 
         try:
-            full_html = await page.content()
+            full_html = await asyncio.wait_for(page.content(), 10)
         except Exception as exc:
             full_html = ""
             self._append_event(
@@ -579,7 +584,7 @@ class GsxtHomeDiagnosticSession:
 
         screenshot_path = self.output_dir / f"{file_prefix}.png"
         try:
-            await page.screenshot(path=str(screenshot_path), full_page=True)
+            await asyncio.wait_for(page.screenshot(path=str(screenshot_path), full_page=True), 10)
         except Exception as exc:
             self._append_event(
                 "diagnostic_capture_error",
