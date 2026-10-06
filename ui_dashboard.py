@@ -202,9 +202,10 @@ def render_metric_cards(snapshot: DashboardSnapshot) -> str:
     card_html = "".join(
         (
             f'<article class="metric-card metric-{tone}">'
-            '<span class="metric-icon" aria-hidden="true"></span>'
             '<div class="metric-copy">'
-            f'<span class="metric-label">{escape(label)}</span>'
+            '<span class="metric-label">'
+            '<span class="metric-mark" aria-hidden="true"></span>'
+            f"{escape(label)}</span>"
             f'<strong class="metric-value">{value}</strong>'
             f'<span class="metric-note">{escape(note)}</span>'
             "</div></article>"
@@ -261,7 +262,9 @@ def render_progress(snapshot: DashboardSnapshot) -> str:
     )
     rows_html = "".join(
         f'<li><span class="progress-dot progress-{tone}"></span>'
-        f'<span>{label}</span><strong>{value}</strong></li>'
+        f'<span class="progress-label">{label}</span>'
+        '<span class="progress-leader" aria-hidden="true"></span>'
+        f"<strong>{value}</strong></li>"
         for label, value, tone in rows
     )
     return (

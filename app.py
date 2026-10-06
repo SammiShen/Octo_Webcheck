@@ -1702,36 +1702,25 @@ def _brand_mark_html() -> str:
 
 
 def _sidebar_html() -> str:
-    icon_home = (
-        '<svg viewBox="0 0 24 24" aria-hidden="true">'
-        '<path d="M3 11.5 12 4l9 7.5"></path>'
-        '<path d="M5.5 10.5V20h13v-9.5"></path>'
-        '<path d="M9.5 20v-5h5v5"></path></svg>'
+    nav_items = (
+        ("01", "工作台", True),
+        ("02", "站点管理", False),
+        ("03", "批量检索", False),
+        ("04", "结果中心", False),
+        ("05", "设置中心", False),
     )
-    icon_grid = (
-        '<svg viewBox="0 0 24 24" aria-hidden="true">'
-        '<rect x="4" y="4" width="6" height="6" rx="1"></rect>'
-        '<rect x="14" y="4" width="6" height="6" rx="1"></rect>'
-        '<rect x="4" y="14" width="6" height="6" rx="1"></rect>'
-        '<rect x="14" y="14" width="6" height="6" rx="1"></rect></svg>'
-    )
-    icon_batch = (
-        '<svg viewBox="0 0 24 24" aria-hidden="true">'
-        '<circle cx="7" cy="7" r="2.5"></circle>'
-        '<circle cx="17" cy="7" r="2.5"></circle>'
-        '<circle cx="7" cy="17" r="2.5"></circle>'
-        '<circle cx="17" cy="17" r="2.5"></circle></svg>'
-    )
-    icon_file = (
-        '<svg viewBox="0 0 24 24" aria-hidden="true">'
-        '<path d="M6 3.5h8l4 4V20.5H6z"></path>'
-        '<path d="M14 3.5v4h4M9 12h6M9 16h6"></path></svg>'
-    )
-    icon_settings = (
-        '<svg viewBox="0 0 24 24" aria-hidden="true">'
-        '<circle cx="12" cy="12" r="3"></circle>'
-        '<path d="M19 12a7 7 0 0 0-.1-1l2-1.5-2-3.4-2.4 1a8 8 0 0 0-1.7-1L14.5 3h-4l-.4 3.1a8 8 0 0 0-1.7 1l-2.4-1-2 3.4L6.1 11a7 7 0 0 0 0 2L4 14.5l2 3.4 2.4-1a8 8 0 0 0 1.7 1l.4 3.1h4l.4-3.1a8 8 0 0 0 1.7-1l2.4 1 2-3.4-2.1-1.5a7 7 0 0 0 .1-1z"></path>'
-        '</svg>'
+    nav_html = "".join(
+        (
+            f'<div class="nav-item active" aria-current="page">'
+            f'<span class="nav-index">{index}</span><span>{label}</span></div>'
+        )
+        if active
+        else (
+            f'<div class="nav-item disabled" aria-disabled="true">'
+            f'<span class="nav-index">{index}</span><span>{label}</span>'
+            '<span class="nav-badge">未开放</span></div>'
+        )
+        for index, label, active in nav_items
     )
     return f"""
     <div class="brand-block">
@@ -1741,13 +1730,8 @@ def _sidebar_html() -> str:
         <p class="brand-subtitle">企业合规风险智能核查平台</p>
       </div>
     </div>
-    <nav class="sidebar-nav" aria-label="工作台导航">
-      <div class="nav-item active" aria-current="page">{icon_home}<span>工作台</span></div>
-      <div class="nav-item disabled" aria-disabled="true">{icon_grid}<span>站点管理</span><span class="nav-badge">暂未开放</span></div>
-      <div class="nav-item disabled" aria-disabled="true">{icon_batch}<span>批量检索</span><span class="nav-badge">暂未开放</span></div>
-      <div class="nav-item disabled" aria-disabled="true">{icon_file}<span>结果中心</span><span class="nav-badge">暂未开放</span></div>
-      <div class="nav-item disabled" aria-disabled="true">{icon_settings}<span>设置中心</span><span class="nav-badge">暂未开放</span></div>
-    </nav>
+    <div class="sidebar-caption">目录</div>
+    <nav class="sidebar-nav" aria-label="工作台导航">{nav_html}</nav>
     """
 
 
@@ -1756,32 +1740,37 @@ def _sidebar_bottom_html() -> str:
     <div class="sidebar-bottom">
       <div class="service-card">
         <div class="service-state"><span class="service-dot"></span>服务运行正常</div>
-        <div class="service-version">当前版本：{escape(APP_VERSION)}</div>
+        <div class="service-version">版本 {escape(APP_VERSION)}</div>
       </div>
       <div class="sidebar-note">本地运行 · 不提供虚拟账号或登录身份</div>
     </div>
     """
 
 
-def _section_heading(title: str, description: str) -> str:
+CHINESE_NUMERALS = "一二三四五六七八九十"
+
+
+def _section_heading(index: int, title: str, description: str) -> str:
     return (
-        '<div class="section-heading"><div>'
-        f"<h2>{escape(title)}</h2><p>{escape(description)}</p>"
-        "</div></div>"
+        '<div class="section-heading"><h2>'
+        f'<span class="section-index">{CHINESE_NUMERALS[index - 1]}、</span>'
+        f"{escape(title)}</h2><p>{escape(description)}</p></div>"
     )
 
 
 def _workflow_heading(site_name: str) -> str:
     return (
-        '<div class="workflow-heading">'
-        f"<h2>检索流程 · {escape(site_name)}</h2>"
-        "<span>请按 1 → 2 → 3 顺序操作</span></div>"
+        '<div class="workflow-heading"><h2>'
+        '<span class="section-index">三、</span>'
+        f'检索流程<span class="workflow-site">{escape(site_name)}</span></h2>'
+        "<span>按（一）→（二）→（三）顺序操作</span></div>"
     )
 
 
 def _step_heading(number: int, title: str, description: str) -> str:
     return (
-        f'<div class="step-heading"><span class="step-number">{number}</span>'
+        '<div class="step-heading">'
+        f'<span class="step-number">（{CHINESE_NUMERALS[number - 1]}）</span>'
         f"<span>{escape(title)}</span></div>"
         f'<p class="step-copy">{escape(description)}</p>'
     )
@@ -1925,6 +1914,10 @@ with gr.Blocks(
                     <h1>企业核查工作台</h1>
                     <p>统一管理企业名单、官方站点检索与证据文件。</p>
                   </div>
+                  <div class="workbench-meta">
+                    <span>Octo Webcheck</span>
+                    <span>网络核查 · 证据留存</span>
+                  </div>
                 </header>
                 """
             )
@@ -1937,6 +1930,7 @@ with gr.Blocks(
             with gr.Group(elem_id="company-card"):
                 gr.HTML(
                     _section_heading(
+                        1,
                         "公司名称",
                         "请输入公司名称，多个公司请用逗号或换行分隔。",
                     )
@@ -1971,8 +1965,9 @@ with gr.Blocks(
             with gr.Group(elem_id="site-selector-card"):
                 gr.HTML(
                     _section_heading(
+                        2,
                         "选择核查站点",
-                        "当前站点将高亮显示；更多工具包含两个信用中国事项。",
+                        "当前站点以下划线标示；更多工具包含两个信用中国事项。",
                     )
                 )
                 with gr.Row(elem_classes=["site-selector-row"]):
@@ -2788,6 +2783,13 @@ with gr.Blocks(
                             )
 
             with gr.Group(elem_id="monitor-card"):
+                gr.HTML(
+                    _section_heading(
+                        4,
+                        "运行监控",
+                        "任务状态、运行日志与检索进度随每次操作刷新。",
+                    )
+                )
                 with gr.Row(elem_classes=["monitor-row"]):
                     with gr.Column(scale=1, elem_classes=["monitor-panel"]):
                         gr.HTML('<div class="monitor-title">任务状态</div>')
@@ -2818,8 +2820,8 @@ with gr.Blocks(
                 gr.HTML(
                     """
                     <div class="global-tip-content">
-                      <span class="global-tip-icon" aria-hidden="true">i</span>
-                      <span><strong>提示：</strong>为确保检索证据准确，请先完成目标网站所需的登录或人工验证。需要系统时间证据的站点会在截图前自动将鼠标移至屏幕顶部；请确认 macOS 已向实际运行 Octo 的 Terminal、iTerm、PyCharm 或 VS Code 授予“屏幕与系统音频录制”权限，并在截图等待期间不要移动鼠标。</span>
+                      <span class="global-tip-icon" aria-hidden="true">注</span>
+                      <span>为确保检索证据准确，请先完成目标网站所需的登录或人工验证。需要系统时间证据的站点会在截图前自动将鼠标移至屏幕顶部；请确认 macOS 已向实际运行 Octo 的 Terminal、iTerm、PyCharm 或 VS Code 授予“屏幕与系统音频录制”权限，并在截图等待期间不要移动鼠标。</span>
                     </div>
                     """
                 )
